@@ -1,0 +1,311 @@
+import os, zipfile, textwrap
+
+base = "/mnt/data/DIGITAL_PAY_Full_Starter"
+os.makedirs(base + "/public", exist_ok=True)
+
+files = {
+"package.json": r'''{
+  "name": "digital-pay-starter",
+  "version": "1.0.0",
+  "private": true,
+  "description": "DIGITAL PAY website and backend starter",
+  "main": "server.js",
+  "scripts": { "start": "node server.js" },
+  "engines": { "node": ">=18" },
+  "dependencies": {
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "helmet": "^8.0.0",
+    "express-rate-limit": "^7.5.0"
+  }
+}''',
+".env.example": r'''PORT=3000
+ADMIN_USER=change-this-admin
+ADMIN_PASSWORD=change-this-long-password
+SESSION_SECRET=replace-with-a-long-random-secret
+# Set these only after the relevant provider issues official merchant credentials.
+ESEWA_MERCHANT_ID=
+ESEWA_SECRET_KEY=
+KHALTI_SECRET_KEY=
+FONEPAY_MERCHANT_CODE=
+FONEPAY_SECRET_KEY=
+''',
+"server.js": r'''require("dotenv").config();
+const express = require("express");
+const helmet = require("helmet");
+const rateLimit = require("express-rate-limit");
+const crypto = require("crypto");
+const fs = require("fs");
+const path = require("path");
+
+const app = express();
+const PORT = process.env.PORT || 3000;
+const DATA_DIR = path.join(__dirname, "data");
+const DB_FILE = path.join(DATA_DIR, "orders.json");
+fs.mkdirSync(DATA_DIR, { recursive: true });
+if (!fs.existsSync(DB_FILE)) fs.writeFileSync(DB_FILE, "[]");
+
+app.use(helmet({ contentSecurityPolicy: false }));
+app.use(express.json({ limit: "20kb" }));
+app.use(express.static(path.join(__dirname, "public")));
+app.use("/api/", rateLimit({ windowMs: 60_000, limit: 60 }));
+
+function readOrders() {
+  try { return JSON.parse(fs.readFileSync(DB_FILE, "utf8")); }
+  catch { return []; }
+}
+function writeOrders(rows) {
+  fs.writeFileSync(DB_FILE, JSON.stringify(rows, null, 2));
+}
+function safeEqual(a, b) {
+  const aa = Buffer.from(String(a || ""));
+  const bb = Buffer.from(String(b || ""));
+  return aa.length === bb.length && crypto.timingSafeEqual(aa, bb);
+}
+function requireAdmin(req, res, next) {
+  const auth = req.headers.authorization || "";
+  const [scheme, encoded] = auth.split(" ");
+  if (scheme !== "Basic" || !encoded) return res.status(401).set("WWW-Authenticate", "Basic").json({ error: "Admin login required" });
+  let decoded = "";
+  try { decoded = Buffer.from(encoded, "base64").toString("utf8"); } catch {}
+  const split = decoded.indexOf(":");
+  const user = decoded.slice(0, split);
+  const pass = decoded.slice(split + 1);
+  if (!process.env.ADMIN_USER || !process.env.ADMIN_PASSWORD ||
+      !safeEqual(user, process.env.ADMIN_USER) || !safeEqual(pass, process.env.ADMIN_PASSWORD)) {
+    return res.status(401).set("WWW-Authenticate", "Basic").json({ error: "Invalid admin login" });
+  }
+  next();
+}
+
+app.get("/api/config", (req, res) => {
+  res.json({
+    brand: "DIGITAL PAY",
+    methods: [
+      { id: "fonepay", name: "Fonepay / Bank QR", enabled: true, note: "Merchant QR only after bank approval" },
+      { id: "esewa", name: "eSewa", enabled: true, note: "Official merchant gateway credentials required" },
+      { id: "khalti", name: "Khalti", enabled: true, note: "Official merchant gateway credentials required" },
+      { id: "upi", name: "Indian UPI", enabled: true, note: "Cross-border provider approval required; visitor UPI QR differs from remote India checkout" }
+    ]
+  });
+});
+
+app.post("/api/orders", (req, res) => {
+  const { customerName, amount, method, description } = req.body || {};
+  const allowed = ["fonepay", "esewa", "khalti", "upi"];
+  const n = Number(amount);
+  if (typeof customerName !== "string" || customerName.trim().length < 2 || customerName.trim().length > 80)
+    return res.status(400).json({ error: "Enter a valid customer name (2–80 characters)." });
+  if (!Number.isFinite(n) || n < 10 || n > 1000000)
+    return res.status(400).json({ error: "Amount must be between NPR 10 and NPR 1,000,000." });
+  if (!allowed.includes(method))
+    return res.status(400).json({ error: "Choose a supported payment method." });
+
+  const order = {
+    id: "DP-" + crypto.randomBytes(5).toString("hex").toUpperCase(),
+    customerName: customerName.trim(),
+    amount: Math.round(n * 100) / 100,
+    method,
+    description: typeof description === "string" ? description.trim().slice(0, 160) : "",
+    status: "PENDING",
+    createdAt: new Date().toISOString()
+  };
+  const rows = readOrders();
+  rows.unshift(order);
+  writeOrders(rows);
+  // Important: creating a request is NOT proof of payment. Never mark paid here.
+  res.status(201).json({
+    order,
+    message: "Payment request created. Payment remains pending until verified by the official provider."
+  });
+});
+
+app.get("/api/orders/:id/status", (req, res) => {
+  const order = readOrders().find(x => x.id === req.params.id);
+  if (!order) return res.status(404).json({ error: "Order not found." });
+  res.json({ id: order.id, status: order.status });
+});
+
+app.get("/api/admin/orders", requireAdmin, (req, res) => {
+  res.json(readOrders());
+});
+
+// Do not expose a public endpoint that marks an order PAID.
+// Add provider-specific callback/webhook handlers only from official API documentation.
+// Each handler must verify provider signature, merchant ID, amount, currency and order ID.
+
+app.get("/api/health", (req, res) => res.json({ ok: true, service: "DIGITAL PAY" }));
+
+app.listen(PORT, () => console.log(`DIGITAL PAY running on port ${PORT}`));
+''',
+"public/index.html": r'''<!doctype html>
+<html lang="ne">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>DIGITAL PAY | Payment</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header class="top"><div class="brand">DIGITAL <span>PAY</span></div><p>Simple • Secure • Digital</p></header>
+<main class="wrap">
+  <section class="panel">
+    <p class="eyebrow">PAYMENT REQUEST</p>
+    <h1>भुक्तानी अनुरोध गर्नुहोस्</h1>
+    <p class="muted">तपाईंको विवरण राखेर भुक्तानी विधि छान्नुहोस्।</p>
+    <form id="payForm">
+      <label>ग्राहकको नाम</label>
+      <input id="customerName" maxlength="80" required placeholder="तपाईंको नाम">
+      <label>रकम (NPR)</label>
+      <input id="amount" type="number" min="10" max="1000000" step="0.01" required placeholder="उदाहरण: 500">
+      <label>सेवा / विवरण</label>
+      <input id="description" maxlength="160" placeholder="Free Fire Diamond / PUBG UC">
+      <label>भुक्तानी विधि</label>
+      <select id="method" required>
+        <option value="fonepay">Fonepay / Bank QR</option>
+        <option value="esewa">eSewa</option>
+        <option value="khalti">Khalti</option>
+        <option value="upi">Indian UPI (approved provider only)</option>
+      </select>
+      <button type="submit">भुक्तानी अनुरोध बनाउनुहोस्</button>
+    </form>
+    <div id="message" class="message" aria-live="polite"></div>
+  </section>
+  <section class="panel note">
+    <h2>भुक्तानी सम्बन्धी जानकारी</h2>
+    <p>यो starter website ले अहिले भुक्तानी अनुरोध मात्र बनाउँछ। पैसा प्राप्त भएको पुष्टि गर्दैन।</p>
+    <p>वास्तविक QR वा gateway चलाउन सम्बन्धित बैंक/प्रदायकको Merchant approval, आधिकारिक API credentials र server-side verification आवश्यक हुन्छ।</p>
+  </section>
+  <p class="foot">© <span id="year"></span> DIGITAL PAY</p>
+</main>
+<script src="/app.js"></script>
+</body>
+</html>''',
+"public/admin.html": r'''<!doctype html>
+<html lang="ne">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>DIGITAL PAY | Admin</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header class="top"><div class="brand">DIGITAL <span>PAY</span></div><p>Admin Dashboard</p></header>
+<main class="wrap">
+  <section class="panel">
+    <h1>Admin Dashboard</h1>
+    <p class="muted">ब्राउजरले Admin login मागेपछि .env मा राखेको username र password प्रयोग गर्नुहोस्।</p>
+    <button id="refresh">Refresh Orders</button>
+    <div id="adminMessage" class="message" aria-live="polite"></div>
+    <div class="tablewrap"><table><thead><tr><th>Order</th><th>Customer</th><th>Amount</th><th>Method</th><th>Status</th><th>Date</th></tr></thead><tbody id="orders"></tbody></table></div>
+  </section>
+  <p class="foot"><a href="/">Back to payment page</a></p>
+</main>
+<script src="/admin.js"></script>
+</body>
+</html>''',
+"public/style.css": r'''*{box-sizing:border-box}body{margin:0;background:#07172c;color:#f5f8ff;font-family:Arial,sans-serif}.top{padding:24px 16px;text-align:center;background:#0d2543;border-bottom:2px solid #18d6a0}.brand{font-size:30px;font-weight:800;letter-spacing:1px}.brand span{color:#18d6a0}.top p{margin:7px 0 0;color:#b8c9dc}.wrap{width:min(100% - 28px,760px);margin:26px auto}.panel{background:#102b4b;border:1px solid #244568;border-radius:16px;padding:22px;margin-bottom:18px;box-shadow:0 12px 30px #0002}.eyebrow{font-size:12px;letter-spacing:2px;color:#18d6a0;font-weight:bold}h1{font-size:25px;margin:8px 0}h2{font-size:19px}.muted{color:#b8c9dc;line-height:1.5}label{display:block;margin:17px 0 7px;font-weight:600}input,select,button{width:100%;padding:14px;border-radius:9px;font-size:16px}input,select{border:1px solid #42617f;background:#071c34;color:white}button{margin-top:20px;border:0;background:#18d6a0;color:#06243a;font-weight:800;cursor:pointer}button:active{transform:scale(.99)}.message{margin-top:16px;line-height:1.55;overflow-wrap:anywhere}.success{border:1px solid #18d6a0;padding:13px;border-radius:9px}.warning{border:1px solid #e6b85c;padding:13px;border-radius:9px}.note p{color:#c8d5e5;line-height:1.55}.foot{text-align:center;color:#9fb2c8;font-size:13px;margin:24px}.foot a{color:#18d6a0}.tablewrap{overflow-x:auto}table{border-collapse:collapse;width:100%;min-width:650px;margin-top:18px}th,td{text-align:left;padding:11px;border-bottom:1px solid #31506e;font-size:13px}th{color:#18d6a0}@media(min-width:650px){.panel{padding:28px}}''',
+"public/app.js": r'''const form = document.getElementById("payForm");
+const message = document.getElementById("message");
+document.getElementById("year").textContent = new Date().getFullYear();
+
+form.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  message.textContent = "अनुरोध बनाउँदै...";
+  const payload = {
+    customerName: document.getElementById("customerName").value,
+    amount: document.getElementById("amount").value,
+    description: document.getElementById("description").value,
+    method: document.getElementById("method").value
+  };
+  try {
+    const response = await fetch("/api/orders", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload)
+    });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || "Request failed");
+    message.innerHTML = `<div class="success"><b>अनुरोध तयार भयो</b><br>Order ID: ${escapeHtml(data.order.id)}<br>Status: PENDING<br><small>यो भुक्तानी सफल भएको प्रमाण होइन। आधिकारिक प्रदायकबाट पुष्टि हुन बाँकी छ।</small></div>`;
+    form.reset();
+  } catch (error) {
+    message.textContent = error.message + " — server चलिरहेको छ कि जाँच गर्नुहोस्।";
+  }
+});
+function escapeHtml(value) {
+  return String(value).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+}''',
+"public/admin.js": r'''const tbody = document.getElementById("orders");
+const msg = document.getElementById("adminMessage");
+async function loadOrders() {
+  msg.textContent = "Loading...";
+  try {
+    const response = await fetch("/api/admin/orders");
+    if (!response.ok) throw new Error("Admin login आवश्यक छ वा login विवरण गलत छ।");
+    const rows = await response.json();
+    tbody.innerHTML = rows.map(o => `<tr>
+      <td>${esc(o.id)}</td><td>${esc(o.customerName)}</td>
+      <td>NPR ${Number(o.amount).toFixed(2)}</td><td>${esc(o.method)}</td>
+      <td>${esc(o.status)}</td><td>${esc(new Date(o.createdAt).toLocaleString())}</td>
+    </tr>`).join("");
+    msg.textContent = `${rows.length} वटा अनुरोध भेटिए।`;
+  } catch (e) { msg.textContent = e.message; }
+}
+function esc(s){return String(s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}
+document.getElementById("refresh").addEventListener("click", loadOrders);
+loadOrders();''',
+"README_NP.md": r'''# DIGITAL PAY — Website + Backend Starter
+
+यो project मा ग्राहक Payment Request page, Admin Dashboard र Node.js backend छन्।
+
+## अहिले के चल्छ?
+- ग्राहकको नाम, रकम, सेवा र payment method छान्ने form
+- Backend मा unique order ID सहित `PENDING` request save हुन्छ
+- Admin Dashboard मा orders हेर्न सकिन्छ
+- API मा basic rate limiting र Helmet headers छन्
+
+## अहिले के चल्दैन?
+- कुनै eSewa/Khalti/Fonepay/UPI बाट वास्तविक पैसा charge वा receive गर्दैन
+- QR generate गर्दैन
+- कुनै order लाई PAID बनाउँदैन
+- Admin login Basic Auth हो; production मा HTTPS र बलियो authentication आवश्यक छ
+- JSON file storage demo/small test का लागि मात्र हो; production मा database चाहिन्छ
+
+## मोबाइलबाट Replit मा चलाउने
+1. ZIP extract गर्नुहोस्।
+2. Replit मा Node.js project बनाउनुहोस्।
+3. `package.json`, `server.js`, `.env.example` र `public` folder upload गर्नुहोस्।
+4. Secrets/Environment Variables मा `.env.example` का variable राख्नुहोस्:
+   - `ADMIN_USER`
+   - `ADMIN_PASSWORD` (लामो, अनुमान गर्न नसकिने password)
+   - `SESSION_SECRET` (random long string)
+5. Run गर्नुहोस्। Replit ले `npm start` चलाउन सक्छ; आवश्यक भए Shell मा `npm install` अनि `npm start` चलाउनुहोस्।
+6. Website URL मा `/` खोल्नुहोस्। Admin का लागि `/admin.html` खोल्नुहोस्।
+
+## वास्तविक Payment Integration अघि
+- व्यवसाय दर्ता, PAN, business bank account र प्रत्येक provider को merchant approval लिनुहोस्।
+- Provider बाट तपाईंको business का लागि जारी official API documentation र credentials मात्र प्रयोग गर्नुहोस्।
+- Credentials लाई server environment secrets मा राख्नुहोस्; frontend मा कहिल्यै नराख्नुहोस्।
+- प्रत्येक provider callback/webhook को signature, merchant account, order ID, exact amount, currency र transaction status server मा verify गर्नुहोस्।
+- Provider को official confirmation नआएसम्म order `PENDING` नै रहनुपर्छ.
+- Indian UPI for visitors physically in Nepal and remote India online checkout are different services. Confirm cross-border online acceptance separately.
+- Provider-specific API code must be implemented from the exact merchant documentation; do not guess endpoints or keys.
+
+## Security
+මෙම starter is not production-ready for live funds. Before launch use HTTPS, persistent database, secure admin sessions + MFA, CSRF protection, audit logs, backups, privacy policy, refund process and provider compliance review.
+'''
+}
+
+for rel, content in files.items():
+    p = os.path.join(base, rel)
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    with open(p, "w", encoding="utf-8") as f:
+        f.write(content)
+
+zip_path = "/mnt/data/DIGITAL_PAY_Full_Starter.zip"
+with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as z:
+    for root, dirs, filenames in os.walk(base):
+        for fn in filenames:
+            p = os.path.join(root, fn)
+            z.write(p, os.path.relpath(p, base))
+print(zip_path, os.path.getsize(zip_path))
